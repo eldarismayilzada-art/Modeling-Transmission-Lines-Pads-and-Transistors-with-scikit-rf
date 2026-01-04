@@ -1,228 +1,407 @@
-# Core Python libraries
-import sys     # Needed for Qt event loop arguments
-import os      # File and directory operations
-import subprocess  # Used to run pads.py as an external process
-import numpy as np # For RF math operations
+import sys
+import os
+import subprocess
 
-# scikit-rf for reading and plotting s2p networks
-import skrf as rf
+import numpy as np
 
-# PyQt6 GUI components
 from PyQt6.QtWidgets import (
-    QApplication, QWidget, QPushButton, QLineEdit,
-    QFileDialog, QVBoxLayout, QLabel, QMessageBox, QHBoxLayout, QFrame
+    QApplication, QWidget, QPushButton, QLabel, QFileDialog,
+    QVBoxLayout, QLineEdit, QStackedWidget, QMessageBox
 )
+from PyQt6.QtCore import Qt, QPropertyAnimation, QRect
+from PyQt6.QtGui import QPainter, QPixmap
 
-# GUI styling imports
-from PyQt6.QtGui import QPixmap, QPalette, QBrush, QFont
-from PyQt6.QtCore import Qt
-
-# Matplotlib for plotting S-parameters
 import matplotlib.pyplot as plt
 
+try:
+    import skrf as rf
+except Exception:
+    rf = None  # We'll show a friendly error if user clicks plot without skrf
 
-# MAIN GUI CLASS
-class PadExtractorGUI(QWidget):
+
+BG_FILENAME = "futuristic-circuit-board-background-with-digital-hud-elements-on-black-modern-photo.jpg"
+
+
+def plot_sparams_db(s2p_path: str, title: str = ""):
+    """Plot S11 and S21 magnitudes in dB vs frequency."""
+    if rf is None:
+        raise RuntimeError("scikit-rf is not installed. Run: pip install scikit-rf")
+
+    ntw = rf.Network(s2p_path)
+    freqs = ntw.frequency.f  # Hz
+
+    s11 = ntw.s[:, 0, 0]
+    s21 = ntw.s[:, 1, 0]
+
+    s11_db = 20 * np.log10(np.maximum(np.abs(s11), 1e-15))
+    s21_db = 20 * np.log10(np.maximum(np.abs(s21), 1e-15))
+
+    plt.figure(figsize=(9, 5))
+    plt.plot(freqs, s11_db, label="S11 (dB)")
+    plt.plot(freqs, s21_db, label="S21 (dB)")
+    plt.title(title or os.path.basename(s2p_path))
+    plt.xlabel("Frequency (Hz)")
+    plt.ylabel("Magnitude (dB)")
+    plt.grid(True)
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+
+class WizardGUI(QWidget):
     def __init__(self):
         super().__init__()
+        self.setWindowTitle("PAD Extraction Wizard")
+        self.resize(900, 550)
 
-        # Set window title and size
-        self.setWindowTitle("RF PAD Extraction Tool")
-        self.resize(800, 500)
+        # ---------- Background (cover) ----------
+        self.bg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), BG_FILENAME)
+        self.bg_pixmap = QPixmap(self.bg_path) if os.path.exists(self.bg_path) else None
 
-
-
-        # Store file paths
-        self.file1_path = None
-        self.file2_path = None
+        # Data
+        self.file_L = None
+        self.file_2L = None
         self.output_dir = None
 
-        # CREATE SEMI-TRANSPARENT PANEL
-        # This panel contains all buttons and inputs
-        panel = QFrame(self)
-        panel.setStyleSheet("""
-            QFrame {
-                background-color: rgba(0, 0, 0, 140);  # Transparent dark background
-                border-radius: 15px;
-            }
-        """)
-        panel.setGeometry(50, 50, 330, 400)  # Position and size
+        # Outputs after run
+        self.out_left_pad = None
+        self.out_right_pad = None
+        self.out_isolated = None
 
-        # Create vertical layout inside the panel
-        layout = QVBoxLayout(panel)
+        # ---------- Stacked pages ----------
+        self.stack = QStackedWidget(self)
+        self.stack.setStyleSheet("background: transparent;")  # IMPORTANT
 
-        # Title text
-        title = QLabel("PAD Extraction GUI")
-        title.setStyleSheet("color: white; font-size: 22px; font-weight: bold;")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(title)
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.addWidget(self.stack)
 
-        # Button styling
-        btn_style = """
-            QPushButton {
-                background-color: #1e90ff;  # Blue button
-                color: white;
-                padding: 10px;
-                border-radius: 10px;
-                font-size: 14px;
-            }
-            QPushButton:hover {
-                background-color: #63b3ff;  # Lighter blue when hovered
-            }
-        """
+        self.pages = []
+        self._build_pages()
+        self.stack.setCurrentIndex(0)
 
-        # FILE 1 BUTTON
-        self.btn_file1 = QPushButton("Select File 1 (.s2p)")
-        self.btn_file1.setStyleSheet(btn_style)
-        self.btn_file1.clicked.connect(self.load_file1)  # Click → load_file1()
-        layout.addWidget(self.btn_file1)
+    # ---------- Background paint ----------
+    def paintEvent(self, event):
+        super().paintEvent(event)
 
-        # FILE 2 BUTTON
-        self.btn_file2 = QPushButton("Select File 2 (.s2p)")
-        self.btn_file2.setStyleSheet(btn_style)
-        self.btn_file2.clicked.connect(self.load_file2)
-        layout.addWidget(self.btn_file2)
+        painter = QPainter(self)
 
-        # OUTPUT DIRECTORY BUTTON
-        self.btn_output = QPushButton("Select Output Directory")
-        self.btn_output.setStyleSheet(btn_style)
-        self.btn_output.clicked.connect(self.load_output_dir)
-        layout.addWidget(self.btn_output)
-
-        # USER INPUTS FOR YEAR + LENGTH
-        self.year_input = QLineEdit()
-        self.year_input.setPlaceholderText("Enter Year (e.g., 2015)")
-        self.year_input.setStyleSheet("padding: 8px; border-radius: 6px;")
-        layout.addWidget(self.year_input)
-
-        self.length_input = QLineEdit()
-        self.length_input.setPlaceholderText("Enter Length (e.g., 600)")
-        self.length_input.setStyleSheet("padding: 8px; border-radius: 6px;")
-        layout.addWidget(self.length_input)
-
-        # RUN BACKEND BUTTON
-        self.btn_run = QPushButton("Run PAD Extraction")
-        self.btn_run.setStyleSheet(btn_style)
-        self.btn_run.clicked.connect(self.run_backend)
-        layout.addWidget(self.btn_run)
-
-        # PLOT BUTTON
-        self.btn_plot = QPushButton("Plot S-Parameters of File 1")
-        self.btn_plot.setStyleSheet(btn_style)
-        self.btn_plot.clicked.connect(self.plot_sparameters)
-        layout.addWidget(self.btn_plot)
-
-
-    # FILE PICKER FUNCTIONS
-    def load_file1(self):
-        file, _ = QFileDialog.getOpenFileName(
-            self, "Select File 1", "", "S2P Files (*.s2p *.S2P)"
-        )
-        if file:
-            self.file1_path = file
-            self.btn_file1.setText(f"File1: {os.path.basename(file)}")
-
-    def load_file2(self):
-        file, _ = QFileDialog.getOpenFileName(
-            self, "Select File 2", "", "S2P Files (*.s2p *.S2P)"
-        )
-        if file:
-            self.file2_path = file
-            self.btn_file2.setText(f"File2: {os.path.basename(file)}")
-
-    def load_output_dir(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select Output Directory")
-        if folder:
-            self.output_dir = folder
-            self.btn_output.setText(f"Output: {folder}")
-
-
-    # RUN BACKEND (pads.py)
-    def run_backend(self):
-        # Ensure user selected all required paths
-        if not self.file1_path or not self.file2_path or not self.output_dir:
-            QMessageBox.warning(self, "Error", "Please select both files and an output directory.")
+        if not self.bg_pixmap or self.bg_pixmap.isNull():
+            painter.fillRect(self.rect(), Qt.GlobalColor.black)
             return
 
-        # Validate year and length input
+        scaled = self.bg_pixmap.scaled(
+            self.size(),
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation
+        )
+
+        x = (scaled.width() - self.width()) // 2
+        y = (scaled.height() - self.height()) // 2
+        painter.drawPixmap(-x, -y, scaled)
+
+    # ---------- UI helpers ----------
+    def _build_pages(self):
+        self.pages.append(self._welcome_page())
+        self.pages.append(self._file_page("Select L file (.s2p)", self.set_L))
+        self.pages.append(self._file_page("Select 2L file (.s2p)", self.set_2L))
+        self.pages.append(self._param_page())
+        self.pages.append(self._output_page())
+        self.pages.append(self._run_and_plot_page())
+
+        for p in self.pages:
+            self.stack.addWidget(p)
+
+    def _base_card(self, title: str):
+        card = QWidget()
+        card.setFixedSize(620, 400)
+
+        card.setStyleSheet("""
+            QWidget {
+                background-color: rgba(0, 0, 0, 155);
+                border-radius: 18px;
+            }
+            QLabel { color: white; }
+            QLineEdit {
+                padding: 10px;
+                border-radius: 10px;
+                background: rgba(255,255,255,235);
+                color: black;
+            }
+            QPushButton {
+                padding: 10px 14px;
+                border-radius: 12px;
+                background-color: rgba(30, 144, 255, 230);
+                color: white;
+                font-weight: 650;
+            }
+            QPushButton:hover { background-color: rgba(99, 179, 255, 240); }
+            QPushButton:disabled { background-color: rgba(120,120,120,160); color: rgba(255,255,255,180); }
+        """)
+
+        layout = QVBoxLayout(card)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        title_lbl = QLabel(title)
+        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_lbl.setStyleSheet("font-size: 22px; font-weight: 800;")
+        layout.addWidget(title_lbl)
+        layout.addSpacing(16)
+        return card, layout
+
+    def _wrap_center(self, card: QWidget) -> QWidget:
+        container = QWidget()
+        container.setStyleSheet("background: transparent;")
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        outer.addWidget(card, alignment=Qt.AlignmentFlag.AlignCenter)
+        return container
+
+    # ---------- Pages ----------
+    def _welcome_page(self):
+        card, layout = self._base_card("Welcome to PAD Extraction")
+
+        if not os.path.exists(self.bg_path):
+            warn = QLabel(
+                f"⚠ Background image not found:\n{BG_FILENAME}\n\n"
+                "Put it in the same folder as frontend.py"
+            )
+            warn.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            warn.setStyleSheet("color: #ffcc66;")
+            layout.addWidget(warn)
+
+        sub = QLabel("This wizard will guide you through\nline isolation and pad extraction.\n\nYou can plot S11/S21 in dB after running.")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub.setStyleSheet("font-size: 14px;")
+        layout.addWidget(sub)
+
+        layout.addSpacing(18)
+
+        btn = QPushButton("Start")
+        btn.clicked.connect(self.next_page)
+        layout.addWidget(btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        return self._wrap_center(card)
+
+    def _file_page(self, title: str, setter):
+        card, layout = self._base_card(title)
+
+        label = QLabel("No file selected")
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setStyleSheet("font-size: 13px;")
+        layout.addWidget(label)
+        layout.addSpacing(10)
+
+        next_btn = QPushButton("Next")
+        next_btn.setEnabled(False)
+
+        def choose():
+            f, _ = QFileDialog.getOpenFileName(self, title, "", "S2P Files (*.s2p *.S2P)")
+            if f:
+                setter(f)
+                label.setText(os.path.basename(f))
+                next_btn.setEnabled(True)
+
+        pick_btn = QPushButton("Select File")
+        pick_btn.clicked.connect(choose)
+
+        layout.addWidget(pick_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addSpacing(10)
+
+        next_btn.clicked.connect(self.next_page)
+        layout.addWidget(next_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        return self._wrap_center(card)
+
+    def _param_page(self):
+        card, layout = self._base_card("Enter parameters")
+
+        self.year_input = QLineEdit()
+        self.year_input.setPlaceholderText("Year (e.g. 2015)")
+        self.length_input = QLineEdit()
+        self.length_input.setPlaceholderText("Length L (e.g. 300)")
+
+        layout.addWidget(self.year_input)
+        layout.addWidget(self.length_input)
+        layout.addSpacing(10)
+
+        next_btn = QPushButton("Next")
+        next_btn.setEnabled(False)
+
+        def validate():
+            try:
+                int(self.year_input.text())
+                int(self.length_input.text())
+                next_btn.setEnabled(True)
+            except ValueError:
+                next_btn.setEnabled(False)
+
+        self.year_input.textChanged.connect(validate)
+        self.length_input.textChanged.connect(validate)
+
+        next_btn.clicked.connect(self.next_page)
+        layout.addWidget(next_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        return self._wrap_center(card)
+
+    def _output_page(self):
+        card, layout = self._base_card("Select output directory")
+
+        self.out_label = QLabel("No directory selected")
+        self.out_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.out_label.setStyleSheet("font-size: 13px;")
+        layout.addWidget(self.out_label)
+        layout.addSpacing(10)
+
+        next_btn = QPushButton("Next")
+        next_btn.setEnabled(False)
+
+        def choose():
+            d = QFileDialog.getExistingDirectory(self, "Select Output Folder")
+            if d:
+                self.output_dir = d
+                self.out_label.setText(d)
+                next_btn.setEnabled(True)
+
+        pick_btn = QPushButton("Choose Folder")
+        pick_btn.clicked.connect(choose)
+
+        layout.addWidget(pick_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addSpacing(10)
+
+        next_btn.clicked.connect(self.next_page)
+        layout.addWidget(next_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        return self._wrap_center(card)
+
+    def _run_and_plot_page(self):
+        card, layout = self._base_card("Run + Plot")
+
+        self.status = QLabel("Click Run to generate pads + isolated line.")
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status.setStyleSheet("font-size: 14px;")
+        layout.addWidget(self.status)
+
+        layout.addSpacing(10)
+
+        run_btn = QPushButton("Run Pad Extraction + Line Isolation")
+        run_btn.clicked.connect(self.run_backend)
+        layout.addWidget(run_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        layout.addSpacing(16)
+
+        # Plot buttons
+        self.btn_plot_L = QPushButton("Plot L (S11/S21 dB)")
+        self.btn_plot_2L = QPushButton("Plot 2L (S11/S21 dB)")
+        self.btn_plot_iso = QPushButton("Plot Isolated Line (S11/S21 dB)")
+        self.btn_plot_left = QPushButton("Plot Left Pad (S11/S21 dB)")
+        self.btn_plot_right = QPushButton("Plot Right Pad (S11/S21 dB)")
+
+        # Disable outputs until run completes
+        self.btn_plot_iso.setEnabled(False)
+        self.btn_plot_left.setEnabled(False)
+        self.btn_plot_right.setEnabled(False)
+
+        self.btn_plot_L.clicked.connect(lambda: self.plot_file(self.file_L, "Original L"))
+        self.btn_plot_2L.clicked.connect(lambda: self.plot_file(self.file_2L, "Original 2L"))
+        self.btn_plot_iso.clicked.connect(lambda: self.plot_file(self.out_isolated, "Isolated Line"))
+        self.btn_plot_left.clicked.connect(lambda: self.plot_file(self.out_left_pad, "Left Pad"))
+        self.btn_plot_right.clicked.connect(lambda: self.plot_file(self.out_right_pad, "Right Pad"))
+
+        layout.addWidget(self.btn_plot_L, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.btn_plot_2L, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.btn_plot_iso, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.btn_plot_left, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.btn_plot_right, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        return self._wrap_center(card)
+
+    # ---------- Navigation ----------
+    def next_page(self):
+        idx = self.stack.currentIndex()
+        if idx < self.stack.count() - 1:
+            self.animate_transition(idx + 1)
+
+    def animate_transition(self, next_idx):
+        geo = self.stack.geometry()
+        nextw = self.stack.widget(next_idx)
+
+        nextw.setGeometry(geo.width(), 0, geo.width(), geo.height())
+        self.stack.setCurrentWidget(nextw)
+
+        anim = QPropertyAnimation(nextw, b"geometry")
+        anim.setDuration(380)
+        anim.setStartValue(QRect(geo.width(), 0, geo.width(), geo.height()))
+        anim.setEndValue(QRect(0, 0, geo.width(), geo.height()))
+        anim.start()
+        self.anim = anim
+
+    # ---------- Setters ----------
+    def set_L(self, f): self.file_L = f
+    def set_2L(self, f): self.file_2L = f
+
+    # ---------- Run backend ----------
+    def run_backend(self):
+        if not self.file_L or not self.file_2L:
+            QMessageBox.warning(self, "Missing", "Please select both S2P files.")
+            return
+        if not self.output_dir:
+            QMessageBox.warning(self, "Missing", "Please select an output directory.")
+            return
+
         try:
             year = int(self.year_input.text())
             length = int(self.length_input.text())
         except ValueError:
-            QMessageBox.warning(self, "Error", "Year and Length must be numbers.")
+            QMessageBox.warning(self, "Error", "Year and Length must be integers.")
             return
 
-        # Run pads.py with arguments in a separate process
         result = subprocess.run(
-            [
-                "C:\\Users\\User\\AppData\\Local\\Programs\\Python\\Python311\\python.exe", # Python path
-                "pads.py",     # Script to run
-                self.file1_path,
-                self.file2_path,
-                str(year),
-                str(length)
-            ],
-            capture_output=True,  # Capture stdout/stderr
-            text=True             # Decode output as text
+            [sys.executable, "pads.py", self.file_L, self.file_2L, str(year), str(length), self.output_dir],
+            capture_output=True,
+            text=True
         )
 
-        # If backend failed, show error message
         if result.returncode != 0:
-            QMessageBox.warning(self, "Error", result.stderr)
+            QMessageBox.critical(self, "Error", result.stderr)
             return
 
-        # pads.py prints two filenames on two lines
-        output_lines = result.stdout.strip().splitlines()
-        if len(output_lines) < 2:
-            QMessageBox.warning(self, "Error", "Backend did not return valid output.")
+        lines = [ln.strip() for ln in result.stdout.splitlines() if ln.strip()]
+        if len(lines) < 3:
+            QMessageBox.critical(self, "Error", "Backend did not return 3 output filenames.")
             return
 
-        left_name = output_lines[0]   # e.g., left_pad_2015_600.s2p
-        right_name = output_lines[1]  # e.g., right_pad_2015_600.s2p
+        left_name, right_name, iso_name = lines[0], lines[1], lines[2]
+        self.out_left_pad = os.path.join(self.output_dir, left_name)
+        self.out_right_pad = os.path.join(self.output_dir, right_name)
+        self.out_isolated = os.path.join(self.output_dir, iso_name)
 
-        # Destination paths
-        left_out = os.path.join(self.output_dir, left_name)
-        right_out = os.path.join(self.output_dir, right_name)
-
-        # Move output files into the chosen folder
-        if os.path.exists(left_name):
-            os.rename(left_name, left_out)
-        if os.path.exists(right_name):
-            os.rename(right_name, right_out)
-
-        QMessageBox.information(
-            self,
-            "Success",
-            f"PAD extraction completed!\nSaved to:\n{left_out}\n{right_out}"
+        self.status.setText(
+            "✅ Done!\n\nOutputs:\n"
+            f"- {left_name}\n- {right_name}\n- {iso_name}\n\nYou can plot outputs now."
         )
 
+        self.btn_plot_iso.setEnabled(True)
+        self.btn_plot_left.setEnabled(True)
+        self.btn_plot_right.setEnabled(True)
 
-    # -----------------------------
-    # PLOTTING FUNCTION
-    # -----------------------------
-    def plot_sparameters(self):
-        # Ensure file 1 is selected
-        if not self.file1_path:
-            QMessageBox.warning(self, "Error", "Select File 1 first.")
+        QMessageBox.information(self, "Success", "Extraction completed.\n\n" + result.stdout.strip())
+
+    # ---------- Plot ----------
+    def plot_file(self, path: str, title: str):
+        if not path or not os.path.exists(path):
+            QMessageBox.warning(self, "Missing", "That file does not exist yet.")
             return
-
-        # Load s2p file using scikit-rf
-        ntw = rf.Network(self.file1_path)
-
-        # Create plot window
-        plt.figure(figsize=(8, 5))
-        ntw.plot_s_db(m=0, n=0, label="S11")  # Plot S11 magnitude in dB
-        ntw.plot_s_db(m=1, n=0, label="S21")  # Plot S21 magnitude in dB
-        plt.title("S-Parameters (dB)")
-        plt.legend()
-        plt.grid()
-        plt.show()
+        try:
+            plot_sparams_db(path, title=title)
+        except Exception as e:
+            QMessageBox.critical(self, "Plot Error", str(e))
 
 
-# -----------------------------
-# RUN THE APPLICATION
-# -----------------------------
-app = QApplication(sys.argv)
-gui = PadExtractorGUI()
-gui.show()
-sys.exit(app.exec())
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    gui = WizardGUI()
+    gui.show()
+    sys.exit(app.exec())
+    
